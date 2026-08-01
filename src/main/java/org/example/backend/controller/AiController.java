@@ -36,12 +36,16 @@ public class AiController {
     public AiController(UserRepository userRepository,
                         UserProfileRepository userProfileRepository,
                         @Value("${google.genai.api-key}") String apiKey) {
-        this.genai = Client.builder().apiKey(apiKey).build();
+        // TEMP DEBUG: confirm the key is actually being loaded
+        System.out.println("[AiController] Gemini key loaded, length=" + (apiKey == null ? "null" : apiKey.length()));
+        this.genai = Client.builder()
+                .apiKey(apiKey)
+                .vertexAI(false)
+                .build();
         this.userRepository = userRepository;
         this.userProfileRepository = userProfileRepository;
     }
 
-    // matches frontend: { messages: [{ role, content }, ...] }
     public record ChatMessage(String role, String content) {}
     public record ChatRequest(List<ChatMessage> messages) {}
 
@@ -59,7 +63,6 @@ public class AiController {
             return ResponseEntity.status(HttpStatus.NOT_FOUND).body(Map.of("error", "User not found"));
         }
 
-        // --- pull name + interests for personalization ---
         String name = user.getForename() != null ? user.getForename() : user.getName();
 
         Set<String> interests = userProfileRepository.findByUserId(user.getId())
@@ -95,8 +98,10 @@ public class AiController {
             String reply = response.text();
             return ResponseEntity.ok(Map.of("reply", reply == null ? "" : reply));
         } catch (Exception e) {
+            // TEMP DEBUG: print the real cause instead of swallowing it
+            e.printStackTrace();
             return ResponseEntity.status(HttpStatus.BAD_GATEWAY)
-                    .body(Map.of("error", "AI request failed"));
+                    .body(Map.of("error", "AI request failed: " + e.getMessage()));
         }
     }
 }

@@ -1,10 +1,11 @@
-package org.example.backend.security; // Make sure this matches your actual package!
+package org.example.backend.security;
 
 import jakarta.servlet.http.HttpServletResponse;
 import jakarta.servlet.http.HttpSession;
 import org.example.backend.model.User;
 import org.example.backend.repository.UserRepository;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.*;
@@ -27,18 +28,10 @@ import org.springframework.web.cors.CorsConfiguration;
 import org.springframework.web.cors.CorsConfigurationSource;
 import org.springframework.web.cors.UrlBasedCorsConfigurationSource;
 import org.springframework.http.HttpStatus;
-
-
-
+import org.springframework.security.web.authentication.AuthenticationFailureHandler;
 import java.util.Arrays;
 import java.util.List;
-
-import java.io.PrintWriter;
 import java.time.LocalDate;
-import java.util.Locale;
-import java.util.Optional;
-
-
 
 @Configuration
 @EnableWebSecurity
@@ -51,44 +44,47 @@ public class SecurityConfig {
     @Autowired
     private JwtAuthenticationFilter jwtAuthFilter;
 
+    // NEW: pulled from application-{profile}.properties
+    @Value("${app.frontend-url}")
+    private String frontendUrl;
+
+    @Value("${app.cors.allowed-origins}")
+    private String[] allowedOrigins;
+
+    @Bean
+    public AuthenticationFailureHandler oauth2FailureHandler() {
+        return (request, response, exception) -> {
+            exception.printStackTrace(); // so you can see the real cause in your console
+            response.sendRedirect(frontendUrl + "/auth-callback?error=oauth_failed");
+        };
+    }
     @Bean
     public SecurityFilterChain filterChain(HttpSecurity http, OAuth2AuthorizedClientService clientService) throws Exception {
         http
-                // 1. ADD THIS LINE: Turn on CORS using the Bean below
                 .cors(cors -> cors.configurationSource(corsConfigurationSource()))
-
                 .csrf(AbstractHttpConfigurer::disable)
                 .oauth2Login(oauth2 -> oauth2
                         .successHandler(oauth2SuccessHandler(clientService))
+                        .failureHandler(oauth2FailureHandler())
                         .authorizationEndpoint(auth -> auth.authorizationRequestRepository(new HttpSessionOAuth2AuthorizationRequestRepository()))
                 )
                 .addFilterBefore(jwtAuthFilter, org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter.class)
                 .authorizeHttpRequests(auth -> auth
-                        // 1. Explicitly permit static resources (JS, CSS, images, JSON)
                         .requestMatchers("/", "/*.js", "/*.css", "/index.html", "/assets/**", "/error").permitAll()
-
-                        // 2. Auth & WebSockets
                         .requestMatchers("/api/auth/**", "/oauth2/**", "/login/oauth2/**", "/ws/**").permitAll()
-
-                        // 3. API - ONLY authenticated
                         .requestMatchers("/api/**").authenticated()
-
-                        // 4. Everything else (React routes) - permitAll so the SPA can load
                         .anyRequest().permitAll()
-                )// Adaugă asta în SecurityFilterChain
+                )
                 .exceptionHandling(exceptions -> exceptions
                         .authenticationEntryPoint((request, response, authException) -> {
-                            // Dacă e un request de tip API, returnează 401, nu redirect la /login
                             if (request.getRequestURI().startsWith("/api/") || request.getRequestURI().startsWith("/login/oauth2/")) {
                                 response.sendError(HttpServletResponse.SC_UNAUTHORIZED, "Unauthorized");
                             } else {
-                                // Pentru restul, lasă-l să meargă la SPA (dacă chiar e nevoie)
                                 response.sendRedirect("/");
                             }
                         })
                 )
                 .exceptionHandling(exceptions -> exceptions
-                        // This is a direct alternative to AntPathRequestMatcher
                         .defaultAuthenticationEntryPointFor(
                                 new HttpStatusEntryPoint(HttpStatus.UNAUTHORIZED),
                                 request -> request.getRequestURI().startsWith("/api/")
@@ -103,7 +99,7 @@ public class SecurityConfig {
         return (request, response, authentication) -> {
 
             System.out.println("[oauth] committed at entry? " + response.isCommitted());
-            String frontendUrl = "https://remotely-nontheosophic-larue.ngrok-free.dev";
+            // frontendUrl now comes from the injected field, no hardcoding
 
             try {
                 OAuth2User oAuth2User = (OAuth2User) authentication.getPrincipal();
@@ -115,12 +111,10 @@ public class SecurityConfig {
 
                 String clientRegistrationId = oauthToken.getAuthorizedClientRegistrationId().toUpperCase();
 
-                // Fallback if needed
                 if (name == null) {
                     name = email;
                 }
 
-                // Fetch the external Access & Refresh Tokens
                 OAuth2AuthorizedClient client = clientService.loadAuthorizedClient(
                         oauthToken.getAuthorizedClientRegistrationId(),
                         oauthToken.getName());
@@ -132,12 +126,10 @@ public class SecurityConfig {
                     refreshToken = client.getRefreshToken().getTokenValue();
                 }
 
-                // Fetch the birthdate based on the provider
                 LocalDate birthdate = "GOOGLE".equals(clientRegistrationId)
                         ? fetchGoogleBirthdate(accessToken) : null;
                 System.out.println("[oauth] committed after birthday? " + response.isCommitted());
 
-                // DB Check: Find existing user or create a new one
                 String finalName = name;
                 User user = userRepository.findByEmail(email).orElseGet(() -> {
                     User newUser = new User();
@@ -149,31 +141,25 @@ public class SecurityConfig {
                     return newUser;
                 });
 
-                // Save the keys to the castle
                 user.setGoogleAccessToken(accessToken);
                 if (refreshToken != null) {
                     user.setGoogleRefreshToken(refreshToken);
                 }
                 userRepository.save(user);
 
-                // Generate the Real Custom JWT
                 String realJwt = jwtService.generateToken(email, name);
 
-                // Safely invalidate the OAuth2 session
                 HttpSession session = request.getSession(false);
                 if (session != null) {
                     session.invalidate();
                 }
                 System.out.println("[oauth] committed before redirect? " + response.isCommitted());
-                response.sendRedirect(frontendUrl + "/auth-callback?token=" + realJwt);
-                // Redirect to frontend with the custom JWT
                 if (!response.isCommitted()) {
                     response.sendRedirect(frontendUrl + "/auth-callback?token=" + realJwt);
                 }
 
             } catch (Exception e) {
                 e.printStackTrace();
-                // Redirect to the frontend with an error parameter instead of printing raw HTML
                 if (!response.isCommitted()) {
                     response.sendRedirect(frontendUrl + "/auth-callback?error=auth_failed");
                 }
@@ -185,14 +171,8 @@ public class SecurityConfig {
     public CorsConfigurationSource corsConfigurationSource() {
         CorsConfiguration configuration = new CorsConfiguration();
 
-        // Add BOTH URLs here. This is the SINGLE source of truth for CORS.
-        configuration.setAllowedOrigins(Arrays.asList(
-                "http://localhost:5173",
-                "https://remotely-nontheosophic-larue.ngrok-free.dev"
-        ));
-
+        configuration.setAllowedOrigins(Arrays.asList(allowedOrigins));
         configuration.setAllowedMethods(Arrays.asList("GET", "POST", "PUT", "DELETE", "OPTIONS"));
-
         configuration.setAllowedHeaders(List.of("*"));
         configuration.setAllowCredentials(true);
 
@@ -210,7 +190,6 @@ public class SecurityConfig {
 
             String url = "https://people.googleapis.com/v1/people/me?personFields=birthdays";
 
-            // Let Spring's Jackson mapper turn the JSON into an easily traversable node
             ResponseEntity<JsonNode> response = restTemplate.exchange(url, HttpMethod.GET, entity, JsonNode.class);
             JsonNode birthdays = response.getBody().path("birthdays");
 
@@ -221,7 +200,6 @@ public class SecurityConfig {
                 int month = dateNode.path("month").asInt(1);
                 int day = dateNode.path("day").asInt(1);
 
-                // Google users can hide their birth year. Ensure we have one before creating the LocalDate.
                 if (year > 0) {
                     return LocalDate.of(year, month, day);
                 }
@@ -229,12 +207,11 @@ public class SecurityConfig {
         } catch (Exception e) {
             System.out.println("Could not fetch Google birthday: " + e.getMessage());
         }
-        return null; // Return null gracefully if user kept it private
+        return null;
     }
 
     @Bean
     public PasswordEncoder passwordEncoder() {
-        return new BCryptPasswordEncoder(); // default strength 10; pass e.g. (12) for slower/stronger
+        return new BCryptPasswordEncoder();
     }
-
 }
